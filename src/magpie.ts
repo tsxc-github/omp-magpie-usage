@@ -2,14 +2,26 @@ import { createHash } from "node:crypto";
 import { existsSync, readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join, resolve } from "node:path";
+import type {
+	UsageAmount,
+	UsageLimit,
+	UsageReport,
+	UsageScope,
+	UsageStatus,
+	UsageUnit,
+	UsageWindow,
+} from "@oh-my-pi/pi-ai";
+
+export type { UsageAmount, UsageLimit, UsageReport, UsageScope, UsageStatus, UsageUnit, UsageWindow };
 
 export interface MagpieQuotaWindow {
 	name: string;
 	used?: number;
 	remaining?: number;
 	resetsAt?: string;
+	display?: string;
 	pool?: string;
-	aside?: string;
+	aside?: boolean | string;
 	text?: boolean;
 	balance?: number;
 	unlimited?: boolean;
@@ -21,56 +33,21 @@ export interface MagpieQuotaWindow {
 export interface MagpieQuotaEntry {
 	provider: string;
 	user?: string;
+	from?: string;
 	kind?: string;
 	readAt?: string;
 	asOf?: string;
 	readDeferred?: boolean;
 	readWhenAsked?: boolean;
-	balance?: number;
+	balance?: string | number;
 	windows?: MagpieQuotaWindow[];
 	error?: string;
-}
-
-export type UsageStatus = "ok" | "warning" | "exhausted" | "unknown";
-export type UsageUnit = "percent" | "usd" | "credits" | "tokens" | "requests" | "minutes" | "bytes" | "unknown";
-
-export interface UsageLimit {
-	id: string;
-	label: string;
-	scope: {
-		shared?: boolean;
-		windowId?: string;
-		accountId?: string;
-		tier?: string;
-	};
-	window?: {
-		id: string;
-		label: string;
-		durationMs?: number;
-		resetsAt?: number;
-		resetInMs?: number;
-	};
-	amount: {
-		used?: number;
-		remaining?: number;
-		limit?: number;
-		usedFraction?: number;
-		remainingFraction?: number;
-		unit: UsageUnit;
-	};
-	status?: UsageStatus;
-}
-
-export interface UsageReport {
-	provider: string;
-	fetchedAt: number;
-	limits: UsageLimit[];
-	metadata?: Record<string, unknown>;
 }
 
 export interface MagpieUsageConfig {
 	ompProvider: string;
 	usageProvider: string;
+	usageProviderExplicit?: boolean;
 	gatewayUrl?: string;
 	autoRefresh: boolean;
 	refreshMaxAgeMs: number;
@@ -85,14 +62,19 @@ export interface EffectiveProviderConfig {
 	authMode?: string;
 }
 
+export interface EffectiveModelsConfig {
+	provider: EffectiveProviderConfig;
+	allProviders: string[];
+}
+
 export interface FetchMagpieUsageOptions {
 	/** Provider ID written into the returned UsageReport (matches registered OMP usage provider). */
 	reportProvider?: string;
 	/** Provider baseUrl configured in OMP (from ModelRegistry or models.yml). */
 	configuredBaseUrl?: string;
-	/** Credential resolved by OMP for `configuredBaseUrl` (never sent to a different override gateway). */
+	/** Credential resolved by OMP for `configuredBaseUrl` (never sent without a verified matching gateway). */
 	ompApiKey?: string;
-	/** Explicit credential for an override gateway (e.g. MAGPIE_API_KEY env var). */
+	/** Explicit credential for an override or unverified loopback gateway (e.g. MAGPIE_API_KEY env var). */
 	overrideApiKey?: string;
 	signal?: AbortSignal;
 	fetchImpl: typeof fetch;
@@ -120,12 +102,13 @@ const MIN_MS = 60_000;
 const EXPLICIT_SCHEME_RE = /^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//;
 const BARE_IPV6_HOST_RE = /^\[[0-9a-fA-F:]+\](?::\d{1,5})?(?:\/.*)?$/;
 const BARE_HOST_PORT_RE = /^[a-zA-Z0-9-]+(?:\.[a-zA-Z0-9-]+)*(?::\d{1,5})?(?:\/.*)?$/;
-const PROFILE_NAME_RE = /^[a-zA-Z0-9._-]+$/;
-const WINDOWS_RESERVED_BASENAME_RE = /^(?:CON|PRN|AUX|NUL|COM[0-9]|LPT[0-9])(?:\.|$)/i;
+const PROFILE_NAME_RE = /^[a-z0-9][a-z0-9._-]{0,63}$/;
+const WINDOWS_RESERVED_BASENAME_RE = /^(?:CON|PRN|AUX|NUL|COM[0-9]|LPT[0-9])(?:\..*)?$/i;
 
 interface RefreshFlight {
 	promise: Promise<boolean>;
 	waiters: number;
+	cancelled: boolean;
 	cancel: () => void;
 }
 
@@ -170,13 +153,23 @@ export function parseHttpOrigin(raw?: string): string | null {
 }
 
 export type GatewayEndpointResolution =
-	| { ok: true; origin: string; isOverrideGateway: boolean }
+	| {
+			ok: true;
+			origin: string;
+			source: "override" | "configured" | "default";
+			/** True ONLY when OMP explicitly configured a gateway matching `origin`. */
+			allowOmpApiKey: boolean;
+	  }
 	| { ok: false; reason: string };
 
 /**
- * Resolve the effective Magpie gateway origin and track whether it differs from
- * OMP's configured provider gateway so OMP credentials are never sent to a different host.
- * Fails closed when an explicitly provided URL is invalid.
+ * Resolve the effective Magpie gateway origin and determine whether OMP's provider
+ * credential may be forwarded to it.
+ *
+ * Security invariants:
+ * - Fails closed when an explicitly provided URL is invalid (never logs the raw URL).
+ * - Never forwards an OMP credential to a different override gateway OR to the
+ *   unverified loopback default when OMP has no configured `baseUrl`.
  */
 export function resolveGatewayEndpoint(opts: {
 	configuredBaseUrl?: string;
@@ -188,53 +181,108 @@ export function resolveGatewayEndpoint(opts: {
 	if (envRaw) {
 		const overrideOrigin = parseHttpOrigin(envRaw);
 		if (!overrideOrigin) {
-			return { ok: false, reason: `Invalid OMP_MAGPIE_URL: ${envRaw}` };
+			return { ok: false, reason: "Invalid OMP_MAGPIE_URL: expected an http(s) URL or host[:port]" };
 		}
 		const configuredOrigin = cfgRaw ? parseHttpOrigin(cfgRaw) : null;
-		const isOverrideGateway = !configuredOrigin || overrideOrigin !== configuredOrigin;
-		return { ok: true, origin: overrideOrigin, isOverrideGateway };
+		const matchesConfigured = configuredOrigin !== null && overrideOrigin === configuredOrigin;
+		return {
+			ok: true,
+			origin: overrideOrigin,
+			source: matchesConfigured ? "configured" : "override",
+			allowOmpApiKey: matchesConfigured,
+		};
 	}
 
 	if (cfgRaw) {
 		const configuredOrigin = parseHttpOrigin(cfgRaw);
 		if (!configuredOrigin) {
-			return { ok: false, reason: `Invalid provider baseUrl: ${cfgRaw}` };
+			return { ok: false, reason: "Invalid provider baseUrl: expected an http(s) URL or host[:port]" };
 		}
-		return { ok: true, origin: configuredOrigin, isOverrideGateway: false };
+		return {
+			ok: true,
+			origin: configuredOrigin,
+			source: "configured",
+			allowOmpApiKey: true,
+		};
 	}
 
-	return { ok: true, origin: DEFAULT_GATEWAY_ORIGIN, isOverrideGateway: false };
+	return {
+		ok: true,
+		origin: DEFAULT_GATEWAY_ORIGIN,
+		source: "default",
+		allowOmpApiKey: false,
+	};
 }
 
 /**
  * Compute a deterministic positive 32-bit integer `cacheVersion` incorporating the
- * effective quota gateway and normalized provider filter so OMP's SQLite usage cache
- * never serves stale reports across `OMP_MAGPIE_URL` or `OMP_MAGPIE_QUOTA_PROVIDERS` changes.
+ * effective quota gateway, normalized provider filter, and a non-reversible fingerprint
+ * of the effective bearer when OMP's own credential identity does not represent the
+ * bearer actually sent (override gateway, unverified loopback default, or alias adapter).
  */
 export function computeCacheVersion(opts: {
 	configuredBaseUrl?: string;
 	envOverride?: string;
 	providerFilter?: string[];
+	/** True for the inference provider adapter whose OMP credential identity is sent when `allowOmpApiKey` holds. */
+	usesOmpCredential?: boolean;
+	overrideApiKey?: string;
+	envMap?: Record<string, string | undefined>;
 }): number {
-	const envRaw = opts.envOverride?.trim();
-	const cfgRaw = opts.configuredBaseUrl?.trim();
+	const endpoint = resolveGatewayEndpoint({
+		configuredBaseUrl: opts.configuredBaseUrl,
+		envOverride: opts.envOverride,
+	});
+
 	let endpointKey: string;
-	if (envRaw) {
-		const parsed = parseHttpOrigin(envRaw);
-		endpointKey = parsed ? `override:${parsed}` : `override-invalid:${envRaw}`;
-	} else if (cfgRaw) {
-		const parsed = parseHttpOrigin(cfgRaw);
-		endpointKey = parsed ? `configured:${parsed}` : `configured-invalid:${cfgRaw}`;
+	let bearerScope: string;
+	if (!endpoint.ok) {
+		endpointKey = `invalid:${shortHash(`${opts.envOverride ?? ""}\0${opts.configuredBaseUrl ?? ""}`, 16)}`;
+		bearerScope = "none";
 	} else {
-		endpointKey = `default:${DEFAULT_GATEWAY_ORIGIN}`;
+		endpointKey = `${endpoint.source}:${endpoint.origin}`;
+		if (opts.usesOmpCredential && endpoint.allowOmpApiKey) {
+			// OMP's own UsageCache.reportKey already keys on `usageCacheIdentity(request.credential)`
+			// for the exact bearer sent to this matching gateway.
+			bearerScope = "omp-credential";
+		} else {
+			const headers = resolveGatewayAuthHeaders({
+				allowOmpApiKey: false,
+				overrideApiKey: opts.overrideApiKey,
+				envMap: opts.envMap,
+			});
+			bearerScope = headers.Authorization
+				? `bearer:${createHash("sha256").update(headers.Authorization).digest("hex")}`
+				: "anon";
+		}
 	}
 
 	const filterKey = opts.providerFilter?.length
 		? [...new Set(opts.providerFilter.map(s => s.trim().toLowerCase()).filter(Boolean))].sort().join(",")
 		: "*";
 
-	const digest = createHash("sha256").update(`magpie-quota-v2\0${endpointKey}\0${filterKey}`).digest();
+	const digest = createHash("sha256")
+		.update(`magpie-quota-v3\0${endpointKey}\0${filterKey}\0${bearerScope}`)
+		.digest();
 	return (digest.readUInt32BE(0) % 0x7fff_fffe) + 1;
+}
+
+/**
+ * Verify that a usage-only alias provider ID does not collide with the inference
+ * provider or any other owned/built-in/configured provider ID.
+ */
+export function isUsageProviderIdAvailable(opts: {
+	usageProvider: string;
+	ompProvider: string;
+	existingProviders: Iterable<string>;
+}): boolean {
+	const candidate = opts.usageProvider.trim().toLowerCase();
+	if (!candidate) return false;
+	if (candidate === opts.ompProvider.trim().toLowerCase()) return false;
+	for (const existing of opts.existingProviders) {
+		if (existing.trim().toLowerCase() === candidate) return false;
+	}
+	return true;
 }
 
 export interface ParsedWindowMeta {
@@ -246,12 +294,13 @@ export interface ParsedWindowMeta {
 }
 
 function slugify(value: string): string {
-	return (
-		value
-			.toLowerCase()
-			.replace(/[^a-z0-9]+/g, "-")
-			.replace(/^-+|-+$/g, "") || "default"
-	);
+	const ascii = value
+		.toLowerCase()
+		.replace(/[^a-z0-9]+/g, "-")
+		.replace(/^-+|-+$/g, "");
+	if (ascii) return ascii;
+	const trimmed = value.trim().toLowerCase();
+	return trimmed ? `u-${shortHash(trimmed, 6)}` : "default";
 }
 
 function parseDurationPart(raw: string): { id: string; label: string; durationMs?: number } {
@@ -348,15 +397,20 @@ function isBalanceCard(entry: MagpieQuotaEntry): boolean {
 	return entry.kind?.trim().toLowerCase() === "balance";
 }
 
+function hasCardBalanceValue(entry: MagpieQuotaEntry): boolean {
+	if (typeof entry.balance === "number") return Number.isFinite(entry.balance);
+	if (typeof entry.balance === "string") return entry.balance.trim().length > 0;
+	return false;
+}
+
 export function shouldRefreshEntry(entry: MagpieQuotaEntry, nowMs: number, maxAgeMs: number): boolean {
 	if (entry.readDeferred === true || isUnreadError(entry.error)) return true;
 
 	const hasWindows = Array.isArray(entry.windows) && entry.windows.length > 0;
 	if (!hasWindows) {
 		if (entry.error) return false;
-		// Balance-only cards legitimately carry no quota windows; only refresh them when stale.
 		const ts = resolveEntryTimestampMs(entry);
-		if (isBalanceCard(entry)) {
+		if (isBalanceCard(entry) && hasCardBalanceValue(entry)) {
 			return ts !== undefined && nowMs - ts >= maxAgeMs;
 		}
 		if (ts === undefined) return true;
@@ -366,6 +420,12 @@ export function shouldRefreshEntry(entry: MagpieQuotaEntry, nowMs: number, maxAg
 	const ts = resolveEntryTimestampMs(entry);
 	if (ts === undefined) return false;
 	return nowMs - ts >= maxAgeMs;
+}
+
+function normalizeOmpKey(raw: string | undefined): string | undefined {
+	const trimmed = raw?.trim();
+	if (!trimmed || trimmed === OMP_NO_AUTH_SENTINEL) return undefined;
+	return trimmed;
 }
 
 function normalizeExplicitKey(
@@ -382,20 +442,20 @@ function normalizeExplicitKey(
 }
 
 export function resolveGatewayAuthHeaders(opts: {
-	isOverrideGateway: boolean;
+	allowOmpApiKey: boolean;
 	ompApiKey?: string;
 	overrideApiKey?: string;
 	envMap?: Record<string, string | undefined>;
 }): Record<string, string> {
 	const envMap = opts.envMap ?? process.env;
 	let token: string | undefined;
-	if (opts.isOverrideGateway) {
-		// Never forward OMP's credential for gateway A to override gateway B.
-		token = normalizeExplicitKey(opts.overrideApiKey ?? envMap[SENTINEL_API_KEY_ENV], envMap);
-	} else {
+	if (opts.allowOmpApiKey) {
 		token =
-			normalizeExplicitKey(opts.ompApiKey, envMap) ??
+			normalizeOmpKey(opts.ompApiKey) ??
 			normalizeExplicitKey(opts.overrideApiKey, envMap);
+	} else {
+		// Never forward an OMP credential without a verified matching gateway.
+		token = normalizeExplicitKey(opts.overrideApiKey ?? envMap[SENTINEL_API_KEY_ENV], envMap);
 	}
 	return token ? { Authorization: `Bearer ${token}` } : {};
 }
@@ -443,8 +503,9 @@ function validateQuotaWindow(raw: unknown): MagpieQuotaWindow | null {
 		used: typeof raw.used === "number" ? raw.used : undefined,
 		remaining: typeof raw.remaining === "number" ? raw.remaining : undefined,
 		resetsAt: typeof raw.resetsAt === "string" ? raw.resetsAt : undefined,
+		display: typeof raw.display === "string" ? raw.display : undefined,
 		pool: typeof raw.pool === "string" ? raw.pool : undefined,
-		aside: typeof raw.aside === "string" ? raw.aside : undefined,
+		aside: typeof raw.aside === "boolean" || typeof raw.aside === "string" ? raw.aside : undefined,
 		text: typeof raw.text === "boolean" ? raw.text : undefined,
 		balance: typeof raw.balance === "number" ? raw.balance : undefined,
 		unlimited: typeof raw.unlimited === "boolean" ? raw.unlimited : undefined,
@@ -456,8 +517,9 @@ function validateQuotaWindow(raw: unknown): MagpieQuotaWindow | null {
 
 /**
  * Strictly validate Magpie `/v1/magpie/quotas` JSON payload at the HTTP boundary.
- * Returns `null` for malformed envelopes or structurally invalid entries so a
- * corrupt response never replaces a valid cached snapshot.
+ * Rejects malformed envelopes, non-string identity fields (`provider`, `user`, `from`),
+ * and invalid window entries so corrupt responses never broaden refresh targets or
+ * overwrite a valid cached snapshot.
  */
 export function parseQuotasPayload(payload: unknown): MagpieQuotaEntry[] | null {
 	if (!isPlainRecord(payload) || !Array.isArray(payload.data)) return null;
@@ -465,6 +527,11 @@ export function parseQuotasPayload(payload: unknown): MagpieQuotaEntry[] | null 
 	for (const item of payload.data) {
 		if (!isPlainRecord(item)) return null;
 		if (typeof item.provider !== "string" || !item.provider.trim()) return null;
+
+		// Preserve account scope strictly: reject malformed non-string identity fields
+		// instead of silently dropping `user` and broadening refresh POSTs to all accounts.
+		if (item.user !== undefined && item.user !== null && typeof item.user !== "string") return null;
+		if (item.from !== undefined && item.from !== null && typeof item.from !== "string") return null;
 
 		let windows: MagpieQuotaWindow[] | undefined;
 		if (item.windows !== undefined && item.windows !== null) {
@@ -477,15 +544,24 @@ export function parseQuotasPayload(payload: unknown): MagpieQuotaEntry[] | null 
 			}
 		}
 
+		let balance: string | number | undefined;
+		if (typeof item.balance === "string") {
+			const trimmed = item.balance.trim();
+			if (trimmed) balance = trimmed;
+		} else if (typeof item.balance === "number" && Number.isFinite(item.balance)) {
+			balance = item.balance;
+		}
+
 		entries.push({
 			provider: item.provider.trim(),
 			user: typeof item.user === "string" && item.user.trim() ? item.user.trim() : undefined,
+			from: typeof item.from === "string" && item.from.trim() ? item.from.trim() : undefined,
 			kind: typeof item.kind === "string" ? item.kind : undefined,
 			readAt: typeof item.readAt === "string" ? item.readAt : undefined,
 			asOf: typeof item.asOf === "string" ? item.asOf : undefined,
 			readDeferred: typeof item.readDeferred === "boolean" ? item.readDeferred : undefined,
 			readWhenAsked: typeof item.readWhenAsked === "boolean" ? item.readWhenAsked : undefined,
-			balance: typeof item.balance === "number" ? item.balance : undefined,
+			balance,
 			windows,
 			error: typeof item.error === "string" ? item.error : undefined,
 		});
@@ -576,7 +652,8 @@ async function awaitFlightWithSignal(
 }
 
 interface RefreshTarget {
-	provider: string;
+	/** Omitted only when bootstrapping all cards via `POST /v1/magpie/quotas/refresh`. */
+	provider?: string;
 	user?: string;
 }
 
@@ -594,45 +671,53 @@ function getOrStartRefreshFlight(
 	}
 
 	const authScope = headers.Authorization ? shortHash(headers.Authorization, 16) : "anon";
-	const key = `${origin}\0${target.provider}\0${target.user ?? ""}\0${authScope}`;
+	const key = `${origin}\0${target.provider ?? "*"}\0${target.user ?? ""}\0${authScope}`;
 	const existing = perFetch.get(key);
-	if (existing) return existing;
+	if (existing && !existing.cancelled) return existing;
 
 	const timed = createTimedSignal(timeoutMs);
 	const url = new URL(`${origin}/v1/magpie/quotas/refresh`);
-	url.searchParams.set("provider", target.provider);
-	if (target.user) {
-		url.searchParams.set("user", target.user);
+	if (target.provider) {
+		url.searchParams.set("provider", target.provider);
+		if (target.user) {
+			url.searchParams.set("user", target.user);
+		}
 	}
 
 	const flight: RefreshFlight = {
 		promise: Promise.resolve(false),
 		waiters: 0,
-		cancel: timed.abort,
+		cancelled: false,
+		cancel: () => {
+			flight.cancelled = true;
+			if (perFetch.get(key) === flight) {
+				perFetch.delete(key);
+			}
+			timed.abort();
+		},
 	};
 
 	// Install the flight in the map BEFORE invoking `fetchImpl` (via deferred microtask)
 	// so even a synchronous throw from `fetchImpl` cleans up cleanly in `finally`.
 	perFetch.set(key, flight);
-	flight.promise = Promise.resolve()
-		.then(async () => {
-			try {
-				const res = await fetchImpl(url.toString(), {
-					method: "POST",
-					headers: { Accept: "application/json", ...headers },
-					signal: timed.signal,
-				});
-				await cancelBodySafely(res);
-				return res.ok;
-			} catch {
-				return false;
-			} finally {
-				timed.cleanup();
-				if (perFetch.get(key) === flight) {
-					perFetch.delete(key);
-				}
+	flight.promise = Promise.resolve().then(async () => {
+		try {
+			const res = await fetchImpl(url.toString(), {
+				method: "POST",
+				headers: { Accept: "application/json", ...headers },
+				signal: timed.signal,
+			});
+			await cancelBodySafely(res);
+			return res.ok;
+		} catch {
+			return false;
+		} finally {
+			timed.cleanup();
+			if (perFetch.get(key) === flight) {
+				perFetch.delete(key);
 			}
-		});
+		}
+	});
 
 	return flight;
 }
@@ -640,13 +725,19 @@ function getOrStartRefreshFlight(
 function mapMagpieUnit(rawUnit?: string): UsageUnit {
 	const normalized = rawUnit?.trim().toLowerCase();
 	if (!normalized || normalized === "%" || normalized === "percent") return "percent";
-	if (normalized === "$" || normalized === "usd" || normalized === "dollars") return "usd";
+	if (normalized === "$" || normalized === "us$" || normalized === "usd" || normalized === "dollars") return "usd";
 	if (normalized === "credit" || normalized === "credits") return "credits";
 	if (normalized === "token" || normalized === "tokens") return "tokens";
 	if (normalized === "request" || normalized === "requests" || normalized === "req" || normalized === "reqs") {
 		return "requests";
 	}
-	if (normalized === "m" || normalized === "min" || normalized === "mins" || normalized === "minute" || normalized === "minutes") {
+	if (
+		normalized === "m" ||
+		normalized === "min" ||
+		normalized === "mins" ||
+		normalized === "minute" ||
+		normalized === "minutes"
+	) {
 		return "minutes";
 	}
 	if (normalized === "b" || normalized === "byte" || normalized === "bytes") return "bytes";
@@ -656,6 +747,97 @@ function mapMagpieUnit(rawUnit?: string): UsageUnit {
 function isPercentageUnit(rawUnit?: string): boolean {
 	const normalized = rawUnit?.trim().toLowerCase();
 	return !normalized || normalized === "%" || normalized === "percent";
+}
+
+function formatGroupedNumber(value: number): string {
+	const rounded = Math.round(value * 100) / 100;
+	const negative = rounded < 0;
+	const absStr = Math.abs(rounded).toString();
+	const [whole, frac] = absStr.split(".");
+	const grouped = whole.replace(/\B(?=(\d{3})+(?!\d))/g, ",");
+	return `${negative ? "-" : ""}${grouped}${frac ? `.${frac}` : ""}`;
+}
+
+function formatBalanceNote(balance: number, rawUnit?: string): string {
+	const unit = rawUnit?.trim();
+	if (!unit) return `${formatGroupedNumber(balance)} left`;
+	if (unit === "¥" || unit === "￥" || unit === "€" || unit === "£") {
+		const sign = balance < 0 ? "-" : "";
+		return `${sign}${unit}${Math.abs(balance).toFixed(2)} left`;
+	}
+	return `${formatGroupedNumber(balance)} ${unit} left`;
+}
+
+export interface ParsedBalanceText {
+	value?: number;
+	unit: UsageUnit;
+	note?: string;
+}
+
+/**
+ * Parse Magpie's card-level `balance` string (e.g. `"$12.34"`, `"¥12.00"`, `"6,291 points left"`,
+ * `"500 credits"`) or numeric value without inventing a currency or percentage.
+ */
+export function parseCardBalance(raw: string | number): ParsedBalanceText | null {
+	if (typeof raw === "number") {
+		if (!Number.isFinite(raw)) return null;
+		return {
+			value: raw,
+			unit: "unknown",
+			note: `${formatGroupedNumber(raw)} left`,
+		};
+	}
+
+	const trimmed = raw.trim();
+	if (!trimmed) return null;
+
+	// Explicit USD currency strings: "$12.34", "-$5.00", "$-5.00", "US$12.34", "USD 12.34", "12.34 USD"
+	const usdPrefix = trimmed.match(/^(-)?\s*(?:US\$|\$|USD)\s*(-)?([\d,]+(?:\.\d+)?)(?:\s+left)?$/i);
+	if (usdPrefix && !(usdPrefix[1] && usdPrefix[2])) {
+		const num = Number(usdPrefix[3].replace(/,/g, ""));
+		if (Number.isFinite(num)) {
+			const signed = usdPrefix[1] || usdPrefix[2] ? -num : num;
+			return { value: signed, unit: "usd" };
+		}
+	}
+	const usdSuffix = trimmed.match(/^(-?[\d,]+(?:\.\d+)?)\s*(?:USD|dollars?)(?:\s+left)?$/i);
+	if (usdSuffix) {
+		const num = Number(usdSuffix[1].replace(/,/g, ""));
+		if (Number.isFinite(num)) {
+			return { value: num, unit: "usd" };
+		}
+	}
+
+	// Explicit known non-USD OMP units: "<num> credits|tokens|requests|minutes|bytes [left]"
+	const unitMatch = trimmed.match(/^(-?[\d,]+(?:\.\d+)?)\s+([a-zA-Z]+)(?:\s+left)?$/);
+	if (unitMatch) {
+		const num = Number(unitMatch[1].replace(/,/g, ""));
+		const mapped = mapMagpieUnit(unitMatch[2]);
+		if (Number.isFinite(num) && mapped !== "percent" && mapped !== "unknown") {
+			return { value: num, unit: mapped };
+		}
+	}
+
+	// Non-USD currency or custom unit (e.g. "¥12.00", "€5.00", "CNY 12.00", "6,291 points left", "100 积分"):
+	// preserve the original text in `notes` and never invent USD or percent.
+	const prefixSignNum = trimmed.match(/^(-)?\s*(?:[¥￥€£]|CNY|RMB|EUR|GBP|JPY|HKD|TWD)\s*(-)?([\d,]+(?:\.\d+)?)/i);
+	if (prefixSignNum && !(prefixSignNum[1] && prefixSignNum[2])) {
+		const num = Number(prefixSignNum[3].replace(/,/g, ""));
+		if (Number.isFinite(num)) {
+			const signed = prefixSignNum[1] || prefixSignNum[2] ? -num : num;
+			return { value: signed, unit: "unknown", note: trimmed };
+		}
+	}
+
+	const leadingNum = trimmed.match(/^(-?[\d,]+(?:\.\d+)?)(?:\s|[^\d.,]|$)/);
+	if (leadingNum) {
+		const num = Number(leadingNum[1].replace(/,/g, ""));
+		if (Number.isFinite(num)) {
+			return { value: num, unit: "unknown", note: trimmed };
+		}
+	}
+
+	return { unit: "unknown", note: trimmed };
 }
 
 function uniqueLimitId(baseId: string, seenIds: Set<string>): string {
@@ -671,11 +853,11 @@ function uniqueLimitId(baseId: string, seenIds: Set<string>): string {
 function buildWindowLimit(
 	win: MagpieQuotaWindow,
 	opts: {
+		reportProvider: string;
 		providerSlug: string;
 		accountToken?: string;
 		accountId?: string;
 		labelPrefix: string;
-		nowMs: number;
 		seenIds: Set<string>;
 	},
 ): UsageLimit | null {
@@ -683,25 +865,30 @@ function buildWindowLimit(
 
 	const meta = parseWindowMeta(win.name, win.pool);
 	const resetsAt = parseTimestampMs(win.resetsAt);
-	const resetInMs = resetsAt !== undefined ? Math.max(0, resetsAt - opts.nowMs) : undefined;
 	const poolSlug = meta.pool ? slugify(meta.pool) : undefined;
 	const baseId = [opts.providerSlug, opts.accountToken, poolSlug, meta.windowId].filter(Boolean).join(":");
-	const scope = {
+	const scope: UsageScope = {
+		provider: opts.reportProvider,
 		shared: true,
 		windowId: meta.windowId,
 		...(opts.accountId ? { accountId: opts.accountId } : {}),
 	};
-	const windowObj = {
+	const windowObj: UsageWindow = {
 		id: meta.windowId,
 		label: meta.windowLabel,
 		...(meta.durationMs !== undefined ? { durationMs: meta.durationMs } : {}),
-		...(resetsAt !== undefined ? { resetsAt, resetInMs } : {}),
+		...(resetsAt !== undefined ? { resetsAt } : {}),
 	};
 
-	// Wallet balance window: report real remaining balance, never as a 0% usage bar.
+	// Wallet balance window: preserve known units cleanly; for unrecognized units (e.g. 积分, ¥, points),
+	// keep the real value and original unit in `notes` without inventing USD or a percentage.
 	if (typeof win.balance === "number" && Number.isFinite(win.balance)) {
-		const unit = mapMagpieUnit(win.unit ?? "usd");
-		if (unit === "percent" || unit === "unknown") return null;
+		const mappedUnit = win.unit ? mapMagpieUnit(win.unit) : "unknown";
+		const unit: UsageUnit = mappedUnit === "percent" ? "unknown" : mappedUnit;
+		const notes =
+			unit === "unknown"
+				? [win.display?.trim() || formatBalanceNote(win.balance, win.unit)]
+				: undefined;
 		return {
 			id: uniqueLimitId(baseId, opts.seenIds),
 			label: `${opts.labelPrefix}${meta.displayLabel}`,
@@ -712,39 +899,49 @@ function buildWindowLimit(
 				unit,
 			},
 			status: win.balance <= 0 ? "exhausted" : "ok",
+			...(notes ? { notes } : {}),
 		};
 	}
 
-	// Non-percentage metered window with explicit amount/limit.
+	// Non-percentage metered window with explicit limit.
+	// Magpie's Go schema uses `json:"amount,omitempty"`, so freshly reset windows omit `amount` when 0.
 	if (!isPercentageUnit(win.unit)) {
 		const unit = mapMagpieUnit(win.unit);
-		if (
-			unit !== "unknown" &&
-			typeof win.amount === "number" &&
-			Number.isFinite(win.amount) &&
-			typeof win.limit === "number" &&
-			Number.isFinite(win.limit) &&
-			win.limit > 0
-		) {
-			const used = Math.max(0, win.amount);
-			const remaining = Math.max(0, win.limit - used);
-			const usedFraction = Math.max(0, Math.min(1, used / win.limit));
-			const remainingFraction = Math.max(0, Math.min(1, 1 - usedFraction));
-			return {
-				id: uniqueLimitId(baseId, opts.seenIds),
-				label: `${opts.labelPrefix}${meta.displayLabel}`,
-				scope,
-				window: windowObj,
-				amount: {
-					used,
-					remaining,
-					limit: win.limit,
-					usedFraction,
-					remainingFraction,
-					unit,
-				},
-				status: deriveStatus((used / win.limit) * 100),
-			};
+		if (typeof win.limit === "number" && Number.isFinite(win.limit) && win.limit > 0) {
+			const hasExplicitAmount = typeof win.amount === "number" && Number.isFinite(win.amount);
+			const isZeroUsageReset =
+				win.amount === undefined &&
+				(win.used === 0 || (win.used === undefined && win.remaining === 100));
+
+			if (hasExplicitAmount || isZeroUsageReset) {
+				const used = hasExplicitAmount ? Math.max(0, win.amount!) : 0;
+				const remaining = Math.max(0, win.limit - used);
+				const usedFraction = Math.max(0, Math.min(1, used / win.limit));
+				const remainingFraction = Math.max(0, Math.min(1, 1 - usedFraction));
+				const notes =
+					unit === "unknown"
+						? [
+								win.display?.trim() ||
+									`${formatGroupedNumber(used)} / ${formatGroupedNumber(win.limit)} ${win.unit!.trim()}`,
+							]
+						: undefined;
+				return {
+					id: uniqueLimitId(baseId, opts.seenIds),
+					label: `${opts.labelPrefix}${meta.displayLabel}`,
+					scope,
+					window: windowObj,
+					amount: {
+						used,
+						remaining,
+						limit: win.limit,
+						usedFraction,
+						remainingFraction,
+						unit,
+					},
+					status: deriveStatus((used / win.limit) * 100),
+					...(notes ? { notes } : {}),
+				};
+			}
 		}
 		return null;
 	}
@@ -777,6 +974,17 @@ function buildWindowLimit(
 	};
 }
 
+/**
+ * Derive a stable, privacy-preserving account identifier independent of card count or order
+ * so OMP usage history never splits one account into multiple series when cards appear/reorder.
+ */
+function stableAccountToken(entry: MagpieQuotaEntry): string | undefined {
+	const userNorm = entry.user?.trim().toLowerCase();
+	const fromNorm = entry.from?.trim().toLowerCase();
+	if (!userNorm && !fromNorm) return undefined;
+	return `acct-${shortHash(`${entry.provider.trim().toLowerCase()}\0${fromNorm ?? ""}\0${userNorm ?? ""}`, 8)}`;
+}
+
 export function buildUsageReport(
 	rawEntries: MagpieQuotaEntry[],
 	opts: { reportProvider: string; nowMs: number; providerFilter?: string[] },
@@ -784,7 +992,7 @@ export function buildUsageReport(
 	const scopedEntries = filterEntries(rawEntries, opts.providerFilter);
 	if (scopedEntries.length === 0) return null;
 
-	// Count accounts per provider to determine whether non-identifying ordinals (#1, #2) are needed.
+	// Count accounts per provider to determine whether non-identifying ordinals (#1, #2) are needed in labels.
 	const providerCounts = new Map<string, number>();
 	for (const entry of scopedEntries) {
 		const key = entry.provider.toLowerCase();
@@ -803,10 +1011,8 @@ export function buildUsageReport(
 		providerOrdinals.set(providerLower, ordinal);
 
 		const providerSlug = slugify(entry.provider);
-		// Opaque, non-identifying token for multi-entry IDs so `--redact` cannot leak emails via limit.id.
-		const accountToken = multiEntry
-			? `acct-${shortHash(`${entry.provider}\0${entry.user ?? ""}\0${ordinal}`, 8)}`
-			: undefined;
+		// Stable opaque account token regardless of card count or order; ordinals stay display-only.
+		const accountToken = stableAccountToken(entry);
 		const multipleForProvider = (providerCounts.get(providerLower) ?? 0) > 1;
 		const labelPrefix = !multiEntry
 			? ""
@@ -834,30 +1040,41 @@ export function buildUsageReport(
 
 			for (const item of enriched) {
 				const built = buildWindowLimit(item.win, {
+					reportProvider: opts.reportProvider,
 					providerSlug,
 					accountToken,
 					accountId: entry.user,
 					labelPrefix,
-					nowMs: opts.nowMs,
 					seenIds,
 				});
 				if (built) entryLimits.push(built);
 			}
-		} else if (isBalanceCard(entry) && typeof entry.balance === "number" && Number.isFinite(entry.balance)) {
-			const baseId = [providerSlug, accountToken, "balance"].filter(Boolean).join(":");
-			entryLimits.push({
-				id: uniqueLimitId(baseId, seenIds),
-				label: `${labelPrefix}Balance`,
-				scope: {
-					shared: true,
-					...(entry.user ? { accountId: entry.user } : {}),
-				},
-				amount: {
-					remaining: entry.balance,
-					unit: "usd",
-				},
-				status: entry.balance <= 0 ? "exhausted" : "ok",
-			});
+		} else if (isBalanceCard(entry) && entry.balance !== undefined) {
+			const parsedBalance = parseCardBalance(entry.balance);
+			if (parsedBalance) {
+				const baseId = [providerSlug, accountToken, "balance"].filter(Boolean).join(":");
+				const status: UsageStatus =
+					parsedBalance.value === undefined
+						? "unknown"
+						: parsedBalance.value <= 0
+							? "exhausted"
+							: "ok";
+				entryLimits.push({
+					id: uniqueLimitId(baseId, seenIds),
+					label: `${labelPrefix}Balance`,
+					scope: {
+						provider: opts.reportProvider,
+						shared: true,
+						...(entry.user ? { accountId: entry.user } : {}),
+					},
+					amount: {
+						...(parsedBalance.value !== undefined ? { remaining: parsedBalance.value } : {}),
+						unit: parsedBalance.unit,
+					},
+					status,
+					...(parsedBalance.note ? { notes: [parsedBalance.note] } : {}),
+				});
+			}
 		}
 
 		if (entryLimits.length > 0) {
@@ -905,7 +1122,7 @@ export async function fetchMagpieUsage(opts: FetchMagpieUsageOptions): Promise<U
 	}
 
 	const headers = resolveGatewayAuthHeaders({
-		isOverrideGateway: endpoint.isOverrideGateway,
+		allowOmpApiKey: endpoint.allowOmpApiKey,
 		ompApiKey: opts.ompApiKey,
 		overrideApiKey: opts.overrideApiKey,
 		envMap: opts.envMap,
@@ -926,17 +1143,48 @@ export async function fetchMagpieUsage(opts: FetchMagpieUsageOptions): Promise<U
 	const targetsToRefresh: RefreshTarget[] = [];
 	if (opts.forceRefresh || opts.config.autoRefresh) {
 		const seenTargets = new Set<string>();
-		for (const entry of scopedEntries) {
-			if (!opts.forceRefresh && !shouldRefreshEntry(entry, nowMs, opts.config.refreshMaxAgeMs)) {
-				continue;
+		const pushTarget = (target: RefreshTarget) => {
+			const key = `${target.provider?.toLowerCase() ?? "*"}\0${target.user?.toLowerCase() ?? ""}`;
+			if (seenTargets.has(key)) return;
+			seenTargets.add(key);
+			targetsToRefresh.push(target);
+		};
+
+		const normalizedFilter = opts.config.providerFilter
+			?.map(p => p.trim())
+			.filter(Boolean);
+
+		if (scopedEntries.length === 0 || (opts.forceRefresh && (!normalizedFilter || normalizedFilter.length === 0))) {
+			// Cold gateway bootstrap or unfiltered force-refresh: `?kept=1` omits accounts/keys
+			// Magpie has never read. Target configured filter providers individually, or trigger
+			// Magpie's refresh-all route (`POST /v1/magpie/quotas/refresh`) when unfiltered.
+			if (normalizedFilter && normalizedFilter.length > 0) {
+				for (const provider of normalizedFilter) {
+					pushTarget({ provider });
+				}
+			} else {
+				pushTarget({});
 			}
-			const provider = entry.provider.trim();
-			if (!provider) continue;
-			const user = entry.user?.trim() || undefined;
-			const targetKey = `${provider}\0${user ?? ""}`;
-			if (seenTargets.has(targetKey)) continue;
-			seenTargets.add(targetKey);
-			targetsToRefresh.push({ provider, user });
+		} else {
+			const presentProviders = new Set<string>();
+			for (const entry of scopedEntries) {
+				const provider = entry.provider.trim();
+				if (!provider) continue;
+				presentProviders.add(provider.toLowerCase());
+				if (!opts.forceRefresh && !shouldRefreshEntry(entry, nowMs, opts.config.refreshMaxAgeMs)) {
+					continue;
+				}
+				const user = entry.user?.trim() || undefined;
+				pushTarget({ provider, user });
+			}
+			// If a provider filter names providers absent from the kept snapshot, bootstrap those too.
+			if (normalizedFilter && normalizedFilter.length > 0) {
+				for (const provider of normalizedFilter) {
+					if (!presentProviders.has(provider.toLowerCase())) {
+						pushTarget({ provider });
+					}
+				}
+			}
 		}
 	}
 
@@ -991,35 +1239,34 @@ function normalizeProfileNameSafe(raw: string | undefined): string | undefined {
 }
 
 /**
- * Resolve OMP's effective agent directory matching OMP's `DirResolver`:
- * `OMP_PROFILE` / `PI_PROFILE` → `~/.omp/profiles/<name>/agent`,
- * else `PI_CODING_AGENT_DIR`, else `~/.omp/agent`.
+ * Fallback OMP agent directory resolution matching OMP's `DirResolver`
+ * (`PI_CONFIG_DIR` + `OMP_PROFILE`/`PI_PROFILE` → `PI_CODING_AGENT_DIR` → `<home>/<PI_CONFIG_DIR>/agent`).
+ * Prefer OMP's injected `pi.pi.getAgentDir()` at runtime.
  */
 export function resolveOmpAgentDir(
 	envMap: Record<string, string | undefined> = process.env,
 	homeDir: string = homedir(),
 ): string {
+	const configDirName = envMap.PI_CONFIG_DIR || ".omp";
 	const rawProfile = envMap.OMP_PROFILE !== undefined ? envMap.OMP_PROFILE : envMap.PI_PROFILE;
 	const profile = normalizeProfileNameSafe(rawProfile);
 	if (profile) {
-		return join(homeDir, ".omp", "profiles", profile, "agent");
+		return join(homeDir, configDirName, "profiles", profile, "agent");
 	}
 	const override = envMap.PI_CODING_AGENT_DIR?.trim();
 	if (override) {
 		return resolve(override);
 	}
-	return join(homeDir, ".omp", "agent");
+	return join(homeDir, configDirName, "agent");
 }
 
 function parseConfigContent(filePath: string, content: string): unknown {
 	const bunRuntime = globalThis as unknown as {
 		Bun?: {
 			YAML?: { parse(input: string): unknown };
-			JSONC?: { parse(input: string): unknown };
 		};
 	};
-	if (filePath.endsWith(".json") || filePath.endsWith(".jsonc")) {
-		if (bunRuntime.Bun?.JSONC?.parse) return bunRuntime.Bun.JSONC.parse(content);
+	if (filePath.endsWith(".json")) {
 		return JSON.parse(content);
 	}
 	if (bunRuntime.Bun?.YAML?.parse) return bunRuntime.Bun.YAML.parse(content);
@@ -1027,54 +1274,71 @@ function parseConfigContent(filePath: string, content: string): unknown {
 }
 
 /**
- * Extract provider config from OMP's parsed models config object (`models.yml`, `models.yaml`,
- * `models.json`, or `models.jsonc`).
+ * Extract provider config and all configured provider IDs from OMP's parsed models config object.
  */
-export function extractProviderConfigFromParsedModels(
+export function extractModelsConfigFromParsed(
 	parsed: unknown,
 	providerName: string,
-): EffectiveProviderConfig {
+): EffectiveModelsConfig {
 	if (!isPlainRecord(parsed) || !isPlainRecord(parsed.providers)) {
-		return { hasExplicitApiKey: false };
+		return { provider: { hasExplicitApiKey: false }, allProviders: [] };
 	}
+	const allProviders = Object.keys(parsed.providers);
 	const providerEntry = parsed.providers[providerName];
 	if (!isPlainRecord(providerEntry)) {
-		return { hasExplicitApiKey: false };
+		return { provider: { hasExplicitApiKey: false }, allProviders };
 	}
 	const apiKey = typeof providerEntry.apiKey === "string" ? providerEntry.apiKey.trim() : "";
 	const baseUrl = typeof providerEntry.baseUrl === "string" ? providerEntry.baseUrl.trim() : "";
 	const authMode = typeof providerEntry.auth === "string" ? providerEntry.auth.trim() : "";
 	return {
-		hasExplicitApiKey: apiKey.length > 0,
-		...(baseUrl ? { baseUrl } : {}),
-		...(authMode ? { authMode } : {}),
+		provider: {
+			hasExplicitApiKey: apiKey.length > 0,
+			...(baseUrl ? { baseUrl } : {}),
+			...(authMode ? { authMode } : {}),
+		},
+		allProviders,
 	};
 }
 
+export function extractProviderConfigFromParsedModels(
+	parsed: unknown,
+	providerName: string,
+): EffectiveProviderConfig {
+	return extractModelsConfigFromParsed(parsed, providerName).provider;
+}
+
 /**
- * Load effective provider settings from OMP's models config following OMP's `ConfigFile`
- * precedence (`models.yml` → `models.yaml` → `models.json` → `models.jsonc`).
+ * Load effective models config following OMP's `ModelsConfigFile` selection:
+ * `models.yml` → `models.yaml` fallback → legacy `models.json` (never standalone `models.jsonc`).
  */
-export function loadEffectiveProviderConfig(
+export function loadEffectiveModelsConfig(
 	providerName: string,
 	agentDir: string = resolveOmpAgentDir(),
-): EffectiveProviderConfig {
-	const candidates = ["models.yml", "models.yaml", "models.json", "models.jsonc"];
+): EffectiveModelsConfig {
+	const candidates = ["models.yml", "models.yaml", "models.json"];
 	for (const filename of candidates) {
 		const filePath = join(agentDir, filename);
 		if (!existsSync(filePath)) continue;
 		try {
 			const raw = readFileSync(filePath, "utf8");
 			const parsed = parseConfigContent(filePath, raw);
-			return extractProviderConfigFromParsedModels(parsed, providerName);
+			return extractModelsConfigFromParsed(parsed, providerName);
 		} catch {
-			return { hasExplicitApiKey: false };
+			return { provider: { hasExplicitApiKey: false }, allProviders: [] };
 		}
 	}
-	return { hasExplicitApiKey: false };
+	return { provider: { hasExplicitApiKey: false }, allProviders: [] };
 }
 
-export function formatUsageSummary(report: UsageReport): string {
+export function loadEffectiveProviderConfig(
+	providerName: string,
+	agentDir: string = resolveOmpAgentDir(),
+): EffectiveProviderConfig {
+	return loadEffectiveModelsConfig(providerName, agentDir).provider;
+}
+
+export function formatUsageSummary(report: UsageReport, nowMs: number = Date.now()): string {
 	const lines: string[] = [];
 	const meta = report.metadata ?? {};
 	const headerParts = [report.provider];
@@ -1087,11 +1351,21 @@ export function formatUsageSummary(report: UsageReport): string {
 		let amountText: string;
 		if (limit.amount.unit === "percent" && limit.amount.used !== undefined) {
 			amountText = `${limit.amount.used.toFixed(1)}% used`;
-		} else if (limit.amount.unit === "usd" && limit.amount.remaining !== undefined && limit.amount.limit === undefined) {
+		} else if (
+			limit.amount.unit === "usd" &&
+			limit.amount.remaining !== undefined &&
+			limit.amount.limit === undefined
+		) {
 			amountText = `$${limit.amount.remaining.toFixed(2)} left`;
+		} else if (limit.amount.unit === "unknown" && limit.notes && limit.notes.length > 0) {
+			amountText =
+				limit.amount.usedFraction !== undefined
+					? `${limit.notes[0]} (${(limit.amount.usedFraction * 100).toFixed(1)}% used)`
+					: limit.notes[0];
 		} else if (limit.amount.used !== undefined && limit.amount.limit !== undefined) {
 			const unitLabel = limit.amount.unit === "usd" ? "" : ` ${limit.amount.unit}`;
-			const usedStr = limit.amount.unit === "usd" ? `$${limit.amount.used.toFixed(2)}` : String(limit.amount.used);
+			const usedStr =
+				limit.amount.unit === "usd" ? `$${limit.amount.used.toFixed(2)}` : String(limit.amount.used);
 			const limitStr =
 				limit.amount.unit === "usd" ? `$${limit.amount.limit.toFixed(2)}` : String(limit.amount.limit);
 			amountText = `${usedStr} / ${limitStr}${unitLabel}`;
@@ -1101,10 +1375,9 @@ export function formatUsageSummary(report: UsageReport): string {
 			amountText = "n/a";
 		}
 
-		const resetSuffix =
-			limit.window?.resetInMs !== undefined
-				? ` · resets in ${formatShortDuration(limit.window.resetInMs)}`
-				: "";
+		const resetInMs =
+			limit.window?.resetsAt !== undefined ? Math.max(0, limit.window.resetsAt - nowMs) : undefined;
+		const resetSuffix = resetInMs !== undefined ? ` · resets in ${formatShortDuration(resetInMs)}` : "";
 		lines.push(`  ${limit.label}: ${amountText} (${status})${resetSuffix}`);
 	}
 
