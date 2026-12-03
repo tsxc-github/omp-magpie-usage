@@ -1,17 +1,16 @@
-import { readFileSync } from "node:fs";
-import { homedir } from "node:os";
-import { join } from "node:path";
 import type { ExtensionAPI } from "@oh-my-pi/pi-coding-agent";
 import {
 	DEFAULT_GET_TIMEOUT_MS,
 	DEFAULT_REFRESH_MAX_AGE_MS,
 	DEFAULT_REFRESH_TIMEOUT_MS,
 	type MagpieUsageConfig,
-	type ModelsYamlProviderHint,
+	OMP_NO_AUTH_SENTINEL,
 	SENTINEL_API_KEY_ENV,
+	computeCacheVersion,
 	fetchMagpieUsage,
 	formatUsageSummary,
-	parseModelsYamlProvider,
+	loadEffectiveProviderConfig,
+	resolveOmpAgentDir,
 } from "./magpie.ts";
 
 function parseBooleanEnv(raw: string | undefined, defaultValue: boolean): boolean {
@@ -30,6 +29,12 @@ function parseNonNegativeIntEnv(raw: string | undefined, defaultValue: number): 
 
 function loadConfig(): MagpieUsageConfig {
 	const ompProvider = process.env.OMP_MAGPIE_PROVIDER?.trim() || "magpie";
+	const rawUsageProvider = process.env.OMP_MAGPIE_USAGE_PROVIDER?.trim();
+	// Keep any usage-only sentinel provider strictly distinct from the inference provider
+	// so we never mutate the inference provider's auth cascade.
+	const usageProvider =
+		rawUsageProvider && rawUsageProvider !== ompProvider ? rawUsageProvider : `${ompProvider}-usage`;
+
 	const gatewayUrl = process.env.OMP_MAGPIE_URL?.trim() || undefined;
 	const autoRefresh = parseBooleanEnv(process.env.OMP_MAGPIE_AUTO_REFRESH, true);
 	const refreshMaxAgeMs = parseNonNegativeIntEnv(
@@ -46,6 +51,7 @@ function loadConfig(): MagpieUsageConfig {
 
 	return {
 		ompProvider,
+		usageProvider,
 		gatewayUrl,
 		autoRefresh,
 		refreshMaxAgeMs,
@@ -58,44 +64,47 @@ function loadConfig(): MagpieUsageConfig {
 	};
 }
 
-function detectModelsYamlProviderHint(providerName: string): ModelsYamlProviderHint {
-	const agentDir = process.env.PI_CODING_AGENT_DIR?.trim() || join(homedir(), ".omp", "agent");
-	const modelsPath = join(agentDir, "models.yml");
-	try {
-		const content = readFileSync(modelsPath, "utf8");
-		return parseModelsYamlProvider(content, providerName);
-	} catch {
-		return { hasApiKey: false };
-	}
+function sanitizeOmpApiKey(raw: string | undefined): string | undefined {
+	const trimmed = raw?.trim();
+	if (!trimmed || trimmed === OMP_NO_AUTH_SENTINEL) return undefined;
+	return trimmed;
 }
 
 export default function magpieUsageExtension(pi: ExtensionAPI) {
 	const config = loadConfig();
-	const modelsHint = detectModelsYamlProviderHint(config.ompProvider);
-	let lastSeenBaseUrl: string | undefined = modelsHint.baseUrl;
-	let lastSeenApiKey: string | undefined;
+	const initialProviderCfg = loadEffectiveProviderConfig(config.ompProvider, resolveOmpAgentDir());
 
 	pi.setLabel("Magpie Usage");
 
+	// Always attach the usage fetcher to the configured inference provider WITHOUT setting `apiKey`.
+	// This leaves `auth: none` and `models.{yml,yaml,json}` inference authentication 100% untouched
+	// while polling automatically whenever the provider carries a real OMP credential.
 	pi.registerProvider(config.ompProvider, {
-		// OMP only polls `usage.fetchUsage` for providers with a credential entry.
-		// Keep `models.yml`'s explicit `apiKey` untouched if present; otherwise supply
-		// the `MAGPIE_API_KEY` env-var sentinel so keyless local Magpie setups still
-		// appear in `omp usage` / `/usage` while env-based remote keys work out of the box.
-		...(modelsHint.hasApiKey ? {} : { apiKey: SENTINEL_API_KEY_ENV }),
 		usage: {
 			id: config.ompProvider,
-			cacheVersion: "magpie-quota-v1",
+			usesRequestKey: true,
 			validatesCredentials: false,
+			get cacheVersion(): number {
+				const liveCfg = loadEffectiveProviderConfig(config.ompProvider, resolveOmpAgentDir());
+				return computeCacheVersion({
+					configuredBaseUrl: liveCfg.baseUrl,
+					envOverride: config.gatewayUrl,
+					providerFilter: config.providerFilter,
+				});
+			},
 			async fetchUsage(
 				params: { baseUrl?: string; credential?: { apiKey?: string }; signal?: AbortSignal },
-				ctx: { fetch?: typeof fetch; logger?: { warn?: (...args: unknown[]) => void; debug?: (...args: unknown[]) => void } },
+				ctx: {
+					fetch?: typeof fetch;
+					logger?: { warn?: (...args: unknown[]) => void; debug?: (...args: unknown[]) => void };
+				},
 			) {
-				if (params.baseUrl) lastSeenBaseUrl = params.baseUrl;
-				if (params.credential?.apiKey) lastSeenApiKey = params.credential.apiKey;
+				const liveCfg = loadEffectiveProviderConfig(config.ompProvider, resolveOmpAgentDir());
 				return fetchMagpieUsage({
-					baseUrl: params.baseUrl ?? lastSeenBaseUrl,
-					apiKey: params.credential?.apiKey,
+					reportProvider: config.ompProvider,
+					configuredBaseUrl: params.baseUrl ?? liveCfg.baseUrl,
+					ompApiKey: sanitizeOmpApiKey(params.credential?.apiKey),
+					overrideApiKey: process.env[SENTINEL_API_KEY_ENV],
 					signal: params.signal,
 					fetchImpl: ctx.fetch ?? globalThis.fetch,
 					config,
@@ -105,6 +114,46 @@ export default function magpieUsageExtension(pi: ExtensionAPI) {
 		},
 	});
 
+	// For keyless setups (e.g. `auth: none` with no `apiKey` in models.{yml,yaml,json}),
+	// OMP skips usage polling on providers without credentials. Register a dedicated
+	// usage-only provider ID (`<ompProvider>-usage`) with the env-var sentinel so `omp usage`
+	// still polls Magpie without installing any `apiKey` into the inference provider's cascade.
+	if (!initialProviderCfg.hasExplicitApiKey) {
+		pi.registerProvider(config.usageProvider, {
+			apiKey: SENTINEL_API_KEY_ENV,
+			usage: {
+				id: config.usageProvider,
+				validatesCredentials: false,
+				get cacheVersion(): number {
+					const liveCfg = loadEffectiveProviderConfig(config.ompProvider, resolveOmpAgentDir());
+					return computeCacheVersion({
+						configuredBaseUrl: liveCfg.baseUrl,
+						envOverride: config.gatewayUrl,
+						providerFilter: config.providerFilter,
+					});
+				},
+				async fetchUsage(
+					params: { signal?: AbortSignal },
+					ctx: {
+						fetch?: typeof fetch;
+						logger?: { warn?: (...args: unknown[]) => void; debug?: (...args: unknown[]) => void };
+					},
+				) {
+					const liveCfg = loadEffectiveProviderConfig(config.ompProvider, resolveOmpAgentDir());
+					return fetchMagpieUsage({
+						reportProvider: config.usageProvider,
+						configuredBaseUrl: liveCfg.baseUrl,
+						overrideApiKey: process.env[SENTINEL_API_KEY_ENV],
+						signal: params.signal,
+						fetchImpl: ctx.fetch ?? globalThis.fetch,
+						config,
+						logger: ctx.logger,
+					});
+				},
+			},
+		});
+	}
+
 	pi.registerCommand("magpie-quota", {
 		description: "Show Magpie gateway subscription quotas (pass 'refresh' to force refresh)",
 		handler: async (args, ctx) => {
@@ -112,9 +161,22 @@ export default function magpieUsageExtension(pi: ExtensionAPI) {
 			if (forceRefresh) {
 				ctx.ui.notify("Refreshing Magpie quotas...", "info");
 			}
+
+			// Resolve the current baseUrl and credential live from ModelRegistry on every invocation
+			// so key rotations take effect immediately and first-run invocations work before any usage poll.
+			const configuredBaseUrl = ctx.modelRegistry.getProviderBaseUrl(config.ompProvider);
+			let ompApiKey: string | undefined;
+			try {
+				ompApiKey = sanitizeOmpApiKey(await ctx.modelRegistry.getApiKeyForProvider(config.ompProvider));
+			} catch {
+				ompApiKey = undefined;
+			}
+
 			const report = await fetchMagpieUsage({
-				baseUrl: lastSeenBaseUrl,
-				apiKey: lastSeenApiKey ?? process.env[SENTINEL_API_KEY_ENV],
+				reportProvider: config.ompProvider,
+				configuredBaseUrl,
+				ompApiKey,
+				overrideApiKey: process.env[SENTINEL_API_KEY_ENV],
 				fetchImpl: globalThis.fetch,
 				config,
 				forceRefresh,
