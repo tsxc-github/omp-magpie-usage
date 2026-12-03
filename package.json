@@ -1,0 +1,27 @@
+{
+  "name": "omp-magpie-usage",
+  "version": "0.1.0",
+  "description": "OMP plugin that surfaces Magpie gateway subscription quotas (e.g. Antigravity agy-cli) in omp usage and /usage.",
+  "type": "module",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/tsxc-github/omp-magpie-usage.git"
+  },
+  "keywords": [
+    "omp",
+    "oh-my-pi",
+    "magpie",
+    "antigravity",
+    "usage",
+    "quota"
+  ],
+  "omp": {
+    "extensions": [
+      "./src/index.ts"
+    ]
+  },
+  "scripts": {
+    "test": "bun test"
+  }
+}
