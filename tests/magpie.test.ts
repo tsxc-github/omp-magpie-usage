@@ -13,6 +13,7 @@ import {
 	computeCacheVersion,
 	deriveStatus,
 	fetchMagpieUsage,
+	fetchMagpieUsageWithDiagnostics,
 	formatUsageSummary,
 	isUsageProviderIdAvailable,
 	loadEffectiveModelsConfig,
@@ -24,6 +25,7 @@ import {
 	resolveGatewayAuthHeaders,
 	resolveGatewayEndpoint,
 	resolveOmpAgentDir,
+	sanitizeUnitToken,
 	shouldRefreshEntry,
 } from "../src/magpie.ts";
 
@@ -278,20 +280,30 @@ describe("parseQuotasPayload & scope preservation", () => {
 });
 
 describe("parseCardBalance, wallet balances, and metered windows", () => {
-	test("parses USD, known OMP units, and preserves non-USD/custom units without inventing currency", () => {
+	test("parses USD, known OMP units, and synthesizes sanitized notes without forwarding raw gateway text", () => {
 		expect(parseCardBalance("$12.34")).toEqual({ value: 12.34, unit: "usd" });
 		expect(parseCardBalance("-$5.00")).toEqual({ value: -5, unit: "usd" });
 		expect(parseCardBalance("500 credits left")).toEqual({ value: 500, unit: "credits" });
-		expect(parseCardBalance("¥12.00")).toEqual({ value: 12, unit: "unknown", note: "¥12.00" });
-		expect(parseCardBalance("¥0.00")).toEqual({ value: 0, unit: "unknown", note: "¥0.00" });
+		expect(parseCardBalance("¥12.00")).toEqual({ value: 12, unit: "unknown", note: "¥12.00 left" });
+		expect(parseCardBalance("¥0.00")).toEqual({ value: 0, unit: "unknown", note: "¥0.00 left" });
 		expect(parseCardBalance("6,291 points left")).toEqual({
 			value: 6291,
 			unit: "unknown",
 			note: "6,291 points left",
 		});
-		expect(parseCardBalance("100积分")).toEqual({ value: 100, unit: "unknown", note: "100积分" });
-	});
+		expect(parseCardBalance("100积分")).toEqual({ value: 100, unit: "unknown", note: "100 积分 left" });
 
+		// Raw gateway emails, prose, and ANSI terminal escapes MUST NEVER reach limit.notes
+		expect(parseCardBalance("¥12.00 (alice@example.com)\x1b[31m")).toEqual({
+			value: 12,
+			unit: "unknown",
+			note: "¥12.00 left",
+		});
+		expect(parseCardBalance("alice@example.com has no credits")).toBeNull();
+		expect(sanitizeUnitToken("积分")).toBe("积分");
+		expect(sanitizeUnitToken("bob@example.com")).toBeUndefined();
+		expect(sanitizeUnitToken("\x1b[2Jpts")).toBeUndefined();
+	});
 	test("renders card string balances, custom-unit balance windows, and newly reset metered windows", () => {
 		const entries: MagpieQuotaEntry[] = [
 			{
@@ -338,14 +350,13 @@ describe("parseCardBalance, wallet balances, and metered windows", () => {
 
 		const cnyCard = report!.limits[0]!;
 		expect(cnyCard.amount).toEqual({ remaining: 12, unit: "unknown" });
-		expect(cnyCard.notes).toEqual(["¥12.00"]);
+		expect(cnyCard.notes).toEqual(["¥12.00 left"]);
 		expect(cnyCard.status).toBe("ok");
 
 		const pointsWin = report!.limits[1]!;
 		expect(pointsWin.amount).toEqual({ remaining: 420, unit: "unknown" });
 		expect(pointsWin.notes).toEqual(["420 积分 left"]);
 		expect(pointsWin.status).toBe("ok");
-
 		const resetUsdWin = report!.limits[2]!;
 		expect(resetUsdWin.amount).toEqual({
 			used: 0,
@@ -372,6 +383,40 @@ describe("parseCardBalance, wallet balances, and metered windows", () => {
 		expect(summary).toContain("¥12.00");
 		expect(summary).toContain("420 积分 left");
 		expect(summary).toContain("$0.00 / $50.00");
+	});
+
+	test("never copies raw gateway window.display text or unsafe unit tokens into limit.notes", () => {
+		const entries: MagpieQuotaEntry[] = [
+			{
+				provider: "qwen",
+				user: "secret@example.com",
+				readAt: "2026-12-03T10:00:00Z",
+				windows: [
+					{
+						name: "Wallet",
+						balance: 420,
+						unit: "积分",
+						display: "420 积分 (secret@example.com)\x1b[2J",
+					},
+					{
+						name: "UnsafeUnit",
+						balance: 10,
+						unit: "secret@example.com",
+						display: "leaked@example.com",
+					},
+				],
+			},
+		];
+		const report = buildUsageReport(entries, {
+			reportProvider: "magpie",
+			nowMs: Date.parse("2026-12-03T10:01:00Z"),
+		})!;
+		expect(report.limits[0]!.notes).toEqual(["420 积分 left"]);
+		expect(report.limits[1]!.notes).toEqual(["10 left"]);
+		const serialized = JSON.stringify(report.limits.map(l => l.notes));
+		expect(serialized).not.toContain("secret@example.com");
+		expect(serialized).not.toContain("leaked@example.com");
+		expect(serialized).not.toContain("\x1b");
 	});
 });
 
@@ -581,6 +626,109 @@ describe("fetchMagpieUsage cold-gateway bootstrap & refresh flight cancellation"
 		expect(postCount).toBe(2);
 		expect(reportB?.limits[0]?.amount.used).toBe(55);
 	});
+
+	test("surfaces scoped-key empty-cache limitation and respects 30s cooldown instead of spamming POST", async () => {
+		let postCount = 0;
+		const warnings: string[] = [];
+
+		const mockFetch = (async (_input: string | URL | Request, init?: RequestInit) => {
+			if ((init?.method ?? "GET") === "POST") {
+				postCount += 1;
+				return makeJsonResponse({ data: [] });
+			}
+			return makeJsonResponse({ data: [] });
+		}) as unknown as typeof fetch;
+
+		const first = await fetchMagpieUsageWithDiagnostics({
+			configuredBaseUrl: "http://127.0.0.1:3425/v1",
+			ompApiKey: "scoped-key",
+			fetchImpl: mockFetch,
+			config: BASE_CONFIG,
+			nowMs: 1_000_000,
+			logger: { warn: (msg: unknown) => warnings.push(String(msg)) },
+		});
+		expect(first.report).toBeNull();
+		expect(first.diagnostic).toContain("scoped API key");
+		expect(postCount).toBe(1);
+		expect(warnings.some(w => w.includes("magpie quota refresh"))).toBe(true);
+
+		// Second autoRefresh poll 5s later (within Magpie's 30s remoteRefreshGap) MUST NOT spam POST
+		const second = await fetchMagpieUsageWithDiagnostics({
+			configuredBaseUrl: "http://127.0.0.1:3425/v1",
+			ompApiKey: "scoped-key",
+			fetchImpl: mockFetch,
+			config: BASE_CONFIG,
+			nowMs: 1_005_000,
+		});
+		expect(second.report).toBeNull();
+		expect(second.diagnostic).toContain("scoped API key");
+		expect(postCount).toBe(1);
+	});
+
+	test("lets refresh flight finish warming gateway cache when caller hits OMP 10s TimeoutError deadline", async () => {
+		const postStarted = Promise.withResolvers<void>();
+		const postFinish = Promise.withResolvers<void>();
+		let postCount = 0;
+		let postAborted = false;
+		let warm = false;
+
+		const mockFetch = (async (_input: string | URL | Request, init?: RequestInit) => {
+			if ((init?.method ?? "GET") === "GET") {
+				return makeJsonResponse({
+					data: warm
+						? [
+								{
+									provider: "agy-cli",
+									user: "a@example.com",
+									readAt: "2026-12-03T10:05:00Z",
+									windows: [{ name: "Gemini · 5 hours", used: 33, remaining: 67 }],
+								},
+							]
+						: [],
+				});
+			}
+			postCount += 1;
+			init?.signal?.addEventListener("abort", () => {
+				postAborted = true;
+			});
+			postStarted.resolve();
+			await postFinish.promise;
+			warm = true;
+			return makeJsonResponse({ data: [] });
+		}) as unknown as typeof fetch;
+
+		// Caller A simulates OMP's 10s AbortSignal.timeout -> TimeoutError abort
+		const timeoutAc = new AbortController();
+		const callA = fetchMagpieUsageWithDiagnostics({
+			configuredBaseUrl: "http://127.0.0.1:3425/v1",
+			fetchImpl: mockFetch,
+			config: BASE_CONFIG,
+			signal: timeoutAc.signal,
+			nowMs: Date.parse("2026-12-03T10:05:00Z"),
+		});
+
+		await postStarted.promise;
+		timeoutAc.abort(new DOMException("The operation timed out.", "TimeoutError"));
+		const resA = await callA;
+
+		expect(resA.report).toBeNull();
+		expect(resA.diagnostic).toContain("exceeded caller deadline");
+		// Underlying POST MUST stay alive so Magpie finishes warming its cache
+		expect(postAborted).toBe(false);
+
+		// Caller B arrives while POST #1 is still running -> joins the same flight (no second POST / no 30s throttle)
+		const callB = fetchMagpieUsageWithDiagnostics({
+			configuredBaseUrl: "http://127.0.0.1:3425/v1",
+			fetchImpl: mockFetch,
+			config: BASE_CONFIG,
+			nowMs: Date.parse("2026-12-03T10:05:00Z"),
+		});
+		postFinish.resolve();
+		const resB = await callB;
+
+		expect(postCount).toBe(1);
+		expect(resB.report?.limits[0]?.amount.used).toBe(33);
+	});
 });
 
 describe("OMP agent dir & models config resolution", () => {
@@ -661,8 +809,10 @@ describe("extension lifecycle, collision guard, single-adapter selection, and /m
 		peekKeys?: Record<string, string | undefined>;
 		keySources?: Record<string, { kind: string; concrete?: boolean } | undefined>;
 		runtimeBaseUrls?: Record<string, string | undefined>;
+		usageProviders?: Map<string, unknown>;
 	}) {
 		const registered = new Map<string, MockRegisteredProvider>();
+		const usageProviders = opts.usageProviders ?? new Map<string, unknown>();
 		const unregistered: string[] = [];
 		const warnings: string[] = [];
 		const handlers = new Map<string, MockEventHandler[]>();
@@ -680,6 +830,9 @@ describe("extension lifecycle, collision guard, single-adapter selection, and /m
 			},
 			credentials: {
 				list: () => opts.storedCredentials ?? [],
+			},
+			usage: {
+				providerFor: (provider: string) => usageProviders.get(provider),
 			},
 		};
 
@@ -714,9 +867,11 @@ describe("extension lifecycle, collision guard, single-adapter selection, and /m
 			setLabel: () => {},
 			registerProvider: (name: string, cfg: MockRegisteredProvider) => {
 				registered.set(name, cfg);
+				if (cfg.usage) usageProviders.set(name, cfg.usage);
 			},
 			unregisterProvider: (name: string) => {
 				registered.delete(name);
+				usageProviders.delete(name);
 				unregistered.push(name);
 			},
 			on: (event: string, fn: MockEventHandler) => {
@@ -735,6 +890,7 @@ describe("extension lifecycle, collision guard, single-adapter selection, and /m
 			pi,
 			registry: makeRegistry(),
 			registered,
+			usageProviders,
 			unregistered,
 			warnings,
 			handlers,
@@ -780,7 +936,7 @@ describe("extension lifecycle, collision guard, single-adapter selection, and /m
 		}
 	});
 
-	test("chooses one usage adapter when OMP already has a stored key, and reevaluates after auth changes", async () => {
+	test("synchronously gates alias on stored/runtime credential changes before cache lookup, with no blocking input hook", async () => {
 		const dir = mkdtempSync(join(tmpdir(), "omp-magpie-single-"));
 		try {
 			writeFileSync(
@@ -788,7 +944,7 @@ describe("extension lifecycle, collision guard, single-adapter selection, and /m
 				"providers:\n  magpie:\n    baseUrl: http://127.0.0.1:3425/v1\n    auth: none\n",
 			);
 
-			// 1. Starts WITH a stored key for `magpie` (even though models.yml has no inline apiKey) -> alias MUST NOT register
+			// 1. Starts WITH a stored key for `magpie` -> CLI startup omits alias
 			const peekKeys: Record<string, string | undefined> = { magpie: "stored-key-1" };
 			const keySources: Record<string, { kind: string; concrete?: boolean } | undefined> = {
 				magpie: { kind: "api_key", concrete: true },
@@ -802,31 +958,124 @@ describe("extension lifecycle, collision guard, single-adapter selection, and /m
 			await magpieUsageExtension(host.pi);
 			expect(host.registered.has("magpie")).toBe(true);
 			expect(host.registered.has("magpie-usage")).toBe(false);
+			// Must NEVER install an `input` hook that could block ordinary prompts
+			expect(host.handlers.has("input")).toBe(false);
 
-			// 2. Stored key removed (e.g. /logout) -> lifecycle hook registers alias
-			peekKeys.magpie = undefined;
-			keySources.magpie = undefined;
-			for (const fn of host.handlers.get("credential_disabled") ?? []) {
+			// 2. Interactive session_start binds live registry (offline — ZERO refreshIfStale calls!)
+			for (const fn of host.handlers.get("session_start") ?? []) {
 				await fn({}, { modelRegistry: host.registry });
 			}
+			expect(host.getRefreshIfStaleCalls()).toBe(0);
 			expect(host.registered.has("magpie-usage")).toBe(true);
-
-			// 3. Runtime `--api-key` added -> alias.supports() returns false immediately, and input hook unregisters alias
-			peekKeys.magpie = "runtime-cli-key";
-			keySources.magpie = { kind: "runtime", concrete: true };
 			const aliasUsage = host.registered.get("magpie-usage")?.usage;
+			// While stored key exists, supports() returns false synchronously BEFORE cache lookup
 			expect(aliasUsage?.supports?.()).toBe(false);
 
-			for (const fn of host.handlers.get("input") ?? []) {
-				await fn({}, { modelRegistry: host.registry });
-			}
-			expect(host.registered.has("magpie-usage")).toBe(false);
-			expect(host.unregistered).toContain("magpie-usage");
+			// 3. Normal `/logout` removes stored key WITHOUT emitting credential_disabled -> supports() flips to true immediately
+			peekKeys.magpie = undefined;
+			keySources.magpie = undefined;
+			expect(aliasUsage?.supports?.()).toBe(true);
+
+			// 4. `/login` adds a stored key -> supports() flips to false immediately (prevents stale alias cache hit!)
+			peekKeys.magpie = "stored-key-2";
+			keySources.magpie = { kind: "api_key", concrete: true };
+			expect(aliasUsage?.supports?.()).toBe(false);
+
+			// 5. Runtime `--api-key` -> supports() also returns false immediately
+			keySources.magpie = { kind: "runtime", concrete: true };
+			expect(aliasUsage?.supports?.()).toBe(false);
 		} finally {
 			rmSync(dir, { recursive: true, force: true });
 		}
 	});
 
+	test("never unregisters alias if another extension took live ownership of that provider ID", async () => {
+		const dir = mkdtempSync(join(tmpdir(), "omp-magpie-owner-"));
+		try {
+			writeFileSync(
+				join(dir, "models.yml"),
+				"providers:\n  magpie:\n    baseUrl: http://127.0.0.1:3425/v1\n    auth: none\n",
+			);
+
+			const builtInProviders: Record<string, { models?: unknown[]; baseUrl?: string }> = {};
+			const host = createMockExtensionHost({
+				agentDir: dir,
+				builtInProviders,
+			});
+			await magpieUsageExtension(host.pi);
+			expect(host.registered.has("magpie-usage")).toBe(true);
+
+			// Simulate another extension taking ownership of `magpie-usage` after Magpie registered it
+			const foreignUsage = { id: "magpie-usage" };
+			host.usageProviders.set("magpie-usage", foreignUsage);
+			builtInProviders["magpie-usage"] = { models: [{ id: "foreign-model" }] };
+
+			for (const fn of host.handlers.get("session_start") ?? []) {
+				await fn({}, { modelRegistry: host.registry });
+			}
+
+			// MUST NOT call unregisterProvider (which would delete the other extension's models/hooks/usage!)
+			expect(host.unregistered).not.toContain("magpie-usage");
+			expect(host.usageProviders.get("magpie-usage")).toBe(foreignUsage);
+		} finally {
+			rmSync(dir, { recursive: true, force: true });
+		}
+	});
+
+	test("defers alias fetch if models.yml gateway changed between cacheVersion and fetchUsage", async () => {
+		const dir = mkdtempSync(join(tmpdir(), "omp-magpie-cache-race-"));
+		try {
+			writeFileSync(
+				join(dir, "models.yml"),
+				"providers:\n  magpie:\n    baseUrl: http://gateway-a:3425/v1\n    auth: none\n",
+			);
+
+			const host = createMockExtensionHost({ agentDir: dir });
+			await magpieUsageExtension(host.pi);
+			for (const fn of host.handlers.get("session_start") ?? []) {
+				await fn({}, { modelRegistry: host.registry });
+			}
+
+			const aliasUsage = host.registered.get("magpie-usage")!.usage!;
+			const requestedUrls: string[] = [];
+			const mockFetch = (async (input: string | URL | Request) => {
+				requestedUrls.push(String(input));
+				return makeJsonResponse({
+					data: [
+						{
+							provider: "agy-cli",
+							user: "b@example.com",
+							readAt: "2026-12-03T10:00:00Z",
+							windows: [{ name: "Gemini · 5 hours", used: 10, remaining: 90 }],
+						},
+					],
+				});
+			}) as unknown as typeof fetch;
+
+			// 1. OMP reads cacheVersion for Gateway A
+			const vA = aliasUsage.cacheVersion;
+
+			// 2. models.yml changes on disk to Gateway B before fetchUsage runs
+			writeFileSync(
+				join(dir, "models.yml"),
+				"providers:\n  magpie:\n    baseUrl: http://gateway-b:3425/v1\n    auth: none\n",
+			);
+
+			// 3. fetchUsage MUST defer (return null without fetching Gateway B under Gateway A's cache key!)
+			const deferred = await aliasUsage.fetchUsage({}, { fetch: mockFetch });
+			expect(deferred).toBeNull();
+			expect(requestedUrls).toEqual([]);
+
+			// 4. Next poll reads cacheVersion for Gateway B and fetches Gateway B cleanly
+			const vB = aliasUsage.cacheVersion;
+			expect(vB).not.toBe(vA);
+			const ok = await aliasUsage.fetchUsage({}, { fetch: mockFetch });
+			expect(ok).not.toBeNull();
+			expect(requestedUrls[0]).toBe("http://gateway-b:3425/v1/magpie/quotas?kept=1");
+		} finally {
+			rmSync(dir, { recursive: true, force: true });
+		}
+	});
 	test("/magpie-quota refreshes ModelRegistry before resolving baseUrl and apiKey", async () => {
 		const dir = mkdtempSync(join(tmpdir(), "omp-magpie-cmd-"));
 		const origFetch = globalThis.fetch;

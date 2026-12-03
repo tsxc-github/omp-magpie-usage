@@ -1,3 +1,4 @@
+import type { UsageProvider } from "@oh-my-pi/pi-ai";
 import type { ExtensionAPI, ProviderConfig } from "@oh-my-pi/pi-coding-agent";
 import {
 	DEFAULT_GET_TIMEOUT_MS,
@@ -8,6 +9,7 @@ import {
 	SENTINEL_API_KEY_ENV,
 	computeCacheVersion,
 	fetchMagpieUsage,
+	fetchMagpieUsageWithDiagnostics,
 	formatUsageSummary,
 	isUsageProviderIdAvailable,
 	loadEffectiveModelsConfig,
@@ -22,6 +24,9 @@ interface AuthStorageLike {
 	};
 	credentials?: {
 		list?: () => Array<{ provider: string }>;
+	};
+	usage?: {
+		providerFor?: (provider: string) => unknown;
 	};
 }
 
@@ -133,12 +138,28 @@ async function hasOmpRequestKey(registry: ModelRegistryLike | undefined, provide
 	return false;
 }
 
+function hasForeignProviderModelsOrBaseUrl(registry: ModelRegistryLike, provider: string): boolean {
+	try {
+		const models = registry.getProviderModels?.(provider);
+		if (Array.isArray(models) && models.length > 0) return true;
+	} catch {
+		// Ignore inspection failure
+	}
+	try {
+		if (registry.getProviderBaseUrl?.(provider) !== undefined) return true;
+	} catch {
+		// Ignore inspection failure
+	}
+	return false;
+}
+
 async function isAliasColliding(opts: {
 	usageProvider: string;
 	ompProvider: string;
 	modelsAllProviders: string[];
 	registry?: ModelRegistryLike;
 	aliasRegistered: boolean;
+	aliasUsageProvider: UsageProvider;
 }): Promise<boolean> {
 	if (
 		!isUsageProviderIdAvailable({
@@ -155,15 +176,15 @@ async function isAliasColliding(opts: {
 
 	const candidateLower = opts.usageProvider.trim().toLowerCase();
 
-	try {
-		const models = registry.getProviderModels?.(opts.usageProvider);
-		if (Array.isArray(models) && models.length > 0) return true;
-	} catch {
-		// Ignore inspection failure
+	if (hasForeignProviderModelsOrBaseUrl(registry, opts.usageProvider)) {
+		return true;
 	}
 
 	try {
-		if (registry.getProviderBaseUrl?.(opts.usageProvider) !== undefined) return true;
+		const existingUsage = registry.authStorage?.usage?.providerFor?.(opts.usageProvider);
+		if (existingUsage !== undefined && existingUsage !== opts.aliasUsageProvider) {
+			return true;
+		}
 	} catch {
 		// Ignore inspection failure
 	}
@@ -205,10 +226,18 @@ export default async function magpieUsageExtension(pi: ExtensionAPI) {
 	let liveModelRegistry: ModelRegistryLike | undefined;
 	let aliasRegistered = false;
 	let warnedCollision = false;
+	let startupOmpHasRequestKey = false;
+	let lastConfigKeyResolved: boolean | undefined;
+	let lastAliasCacheKey: { baseUrl: string | undefined; cacheVersion: number } | undefined;
 
 	pi.setLabel("Magpie Usage");
 
-	function getLiveBaseUrl(): string | undefined {
+	/**
+	 * Resolve the configured gateway URL for the inference provider adapter.
+	 * Uses `ModelRegistry.getProviderBaseUrl` when live so it matches `params.baseUrl`
+	 * that OMP bakes into `UsageCache.reportKey`.
+	 */
+	function getInferenceConfiguredBaseUrl(): string | undefined {
 		if (liveModelRegistry && typeof liveModelRegistry.getProviderBaseUrl === "function") {
 			try {
 				return liveModelRegistry.getProviderBaseUrl(config.ompProvider);
@@ -219,95 +248,201 @@ export default async function magpieUsageExtension(pi: ExtensionAPI) {
 		return loadEffectiveModelsConfig(config.ompProvider, getOmpAgentDir(pi)).provider.baseUrl;
 	}
 
-	const aliasProviderRegistration: ProviderConfig = {
-		apiKey: SENTINEL_API_KEY_ENV,
-		usage: {
-			id: config.usageProvider,
-			validatesCredentials: false,
-			supports(): boolean {
-				// Synchronously yield if a runtime `--api-key` override is active on the inference provider.
+	/**
+	 * Resolve the configured gateway URL for the usage-only alias synchronously from disk
+	 * (offline, no `refreshIfStale`), so `cacheVersion` and `fetchUsage` always target the
+	 * exact same gateway even immediately after `models.yml` is edited or removed.
+	 */
+	function getAliasConfiguredBaseUrl(): string | undefined {
+		const modelsCfg = loadEffectiveModelsConfig(config.ompProvider, getOmpAgentDir(pi));
+		if (modelsCfg.hasFile) {
+			return modelsCfg.hasProviderEntry ? modelsCfg.provider.baseUrl : undefined;
+		}
+		if (liveModelRegistry && typeof liveModelRegistry.getProviderBaseUrl === "function") {
+			try {
+				return liveModelRegistry.getProviderBaseUrl(config.ompProvider);
+			} catch {
+				return undefined;
+			}
+		}
+		return undefined;
+	}
+
+	/**
+	 * Verify that THIS extension still owns `config.usageProvider` in the live registry
+	 * before ever calling `pi.unregisterProvider` (OMP unregisters by name, not by sourceId).
+	 */
+	function ownsLiveAlias(registry: ModelRegistryLike): boolean {
+		if (!aliasRegistered) return false;
+		if (hasForeignProviderModelsOrBaseUrl(registry, config.usageProvider)) {
+			return false;
+		}
+		if (typeof registry.authStorage?.usage?.providerFor === "function") {
+			try {
+				return registry.authStorage.usage.providerFor(config.usageProvider) === aliasUsageProvider;
+			} catch {
+				return false;
+			}
+		}
+		return true;
+	}
+
+	const aliasUsageProvider: UsageProvider = {
+		id: config.usageProvider,
+		validatesCredentials: false,
+		supports(): boolean {
+			const modelsCfg = loadEffectiveModelsConfig(config.ompProvider, getOmpAgentDir(pi));
+			if (
+				!isUsageProviderIdAvailable({
+					usageProvider: config.usageProvider,
+					ompProvider: config.ompProvider,
+					existingProviders: modelsCfg.allProviders,
+				})
+			) {
+				return false;
+			}
+
+			if (liveModelRegistry) {
+				if (!ownsLiveAlias(liveModelRegistry)) {
+					return false;
+				}
+				// Synchronously check live AuthStorage BEFORE OMP serves a fresh cached alias report
+				// or polls Magpie. Covers `--api-key` runtime keys, `/login` stored keys, OAuth,
+				// env keys, and loaded `models.yml` keys — and flips back immediately on `/logout`
+				// without depending on `credential_disabled` or input hooks.
 				try {
-					if (liveModelRegistry?.authStorage?.keys?.source?.(config.ompProvider)?.kind === "runtime") {
+					const source = liveModelRegistry.authStorage?.keys?.source?.(config.ompProvider);
+					if (source !== undefined) {
+						if (source.kind === "config") {
+							return lastConfigKeyResolved === false;
+						}
 						return false;
 					}
 				} catch {
-					// Proceed to async check in fetchUsage
+					// Fall through
 				}
 				return true;
+			}
+
+			return !startupOmpHasRequestKey;
+		},
+		get cacheVersion(): number {
+			const configuredBaseUrl = getAliasConfiguredBaseUrl();
+			const version = computeCacheVersion({
+				configuredBaseUrl,
+				envOverride: config.gatewayUrl,
+				providerFilter: config.providerFilter,
+				usesOmpCredential: false,
+				overrideApiKey: process.env[SENTINEL_API_KEY_ENV],
+				envMap: process.env,
+			});
+			lastAliasCacheKey = { baseUrl: configuredBaseUrl, cacheVersion: version };
+			return version;
+		},
+		async fetchUsage(
+			params: { signal?: AbortSignal },
+			ctx: {
+				fetch?: typeof fetch;
+				logger?: { warn?: (...args: unknown[]) => void; debug?: (...args: unknown[]) => void };
 			},
-			get cacheVersion(): number {
-				return computeCacheVersion({
-					configuredBaseUrl: getLiveBaseUrl(),
-					envOverride: config.gatewayUrl,
-					providerFilter: config.providerFilter,
-					usesOmpCredential: false,
-					overrideApiKey: process.env[SENTINEL_API_KEY_ENV],
-					envMap: process.env,
-				});
-			},
-			async fetchUsage(
-				params: { signal?: AbortSignal },
-				ctx: {
-					fetch?: typeof fetch;
-					logger?: { warn?: (...args: unknown[]) => void; debug?: (...args: unknown[]) => void };
-				},
-			) {
-				// Re-check live auth/config before polling so the alias yields cleanly if
-				// the inference provider gained a key since the last lifecycle hook.
-				if (liveModelRegistry) {
-					await reconcileAliasRegistration(liveModelRegistry);
-					if (!aliasRegistered) return null;
-				}
-				return fetchMagpieUsage({
-					reportProvider: config.usageProvider,
-					configuredBaseUrl: getLiveBaseUrl(),
-					overrideApiKey: process.env[SENTINEL_API_KEY_ENV],
-					signal: params.signal,
-					fetchImpl: ctx.fetch ?? globalThis.fetch,
-					config,
-					logger: ctx.logger,
-				});
-			},
+		) {
+			// Resolve endpoint offline without mutating ModelRegistry mid-fetch; if `models.yml`
+			// changed between OMP's cache-key computation and this fetch, defer so Gateway B is
+			// never stored under Gateway A's cache key.
+			const configuredBaseUrl = getAliasConfiguredBaseUrl();
+			const currentVersion = computeCacheVersion({
+				configuredBaseUrl,
+				envOverride: config.gatewayUrl,
+				providerFilter: config.providerFilter,
+				usesOmpCredential: false,
+				overrideApiKey: process.env[SENTINEL_API_KEY_ENV],
+				envMap: process.env,
+			});
+			if (lastAliasCacheKey !== undefined && lastAliasCacheKey.cacheVersion !== currentVersion) {
+				return null;
+			}
+
+			// Re-verify live OMP request key asynchronously (catches config `!command`/env refs).
+			if (liveModelRegistry && (await hasOmpRequestKey(liveModelRegistry, config.ompProvider))) {
+				lastConfigKeyResolved = true;
+				return null;
+			}
+
+			return fetchMagpieUsage({
+				reportProvider: config.usageProvider,
+				configuredBaseUrl,
+				overrideApiKey: process.env[SENTINEL_API_KEY_ENV],
+				signal: params.signal,
+				fetchImpl: ctx.fetch ?? globalThis.fetch,
+				config,
+				logger: ctx.logger,
+			});
 		},
 	};
 
+	const aliasProviderRegistration: ProviderConfig = {
+		apiKey: SENTINEL_API_KEY_ENV,
+		usage: aliasUsageProvider,
+	};
+
+	/**
+	 * Offline, non-blocking alias reconciliation against the live session ModelRegistry.
+	 * Never calls `refreshIfStale()` so unrelated slow discovery providers cannot delay hooks.
+	 * Never calls `unregisterProvider()` unless this extension still owns the live alias.
+	 */
 	async function reconcileAliasRegistration(registry: ModelRegistryLike): Promise<void> {
 		liveModelRegistry = registry;
-		try {
-			await registry.refreshIfStale?.();
-		} catch {
-			// Continue with current loaded registry snapshot if refresh fails
+
+		// If another extension took over `config.usageProvider` after we registered it,
+		// relinquish our local flag without touching the other extension's registration.
+		if (aliasRegistered && !ownsLiveAlias(registry)) {
+			aliasRegistered = false;
+			if (!warnedCollision) {
+				warnedCollision = true;
+				pi.logger?.warn?.(
+					`Relinquished Magpie usage-only alias "${config.usageProvider}": another provider now owns that ID.`,
+				);
+			}
+			return;
 		}
 
 		const modelsCfg = loadEffectiveModelsConfig(config.ompProvider, getOmpAgentDir(pi));
 		const ompHasRequestKey = await hasOmpRequestKey(registry, config.ompProvider);
+		lastConfigKeyResolved = ompHasRequestKey;
+
 		const collision = await isAliasColliding({
 			usageProvider: config.usageProvider,
 			ompProvider: config.ompProvider,
 			modelsAllProviders: modelsCfg.allProviders,
 			registry,
 			aliasRegistered,
+			aliasUsageProvider,
 		});
 
-		const shouldRegister = !collision && !ompHasRequestKey;
-		if (shouldRegister && !aliasRegistered) {
-			pi.registerProvider(config.usageProvider, aliasProviderRegistration);
-			aliasRegistered = true;
-			warnedCollision = false;
-		} else if (!shouldRegister && aliasRegistered) {
-			pi.unregisterProvider(config.usageProvider);
-			aliasRegistered = false;
-			if (collision) {
+		if (collision) {
+			if (aliasRegistered && ownsLiveAlias(registry)) {
+				pi.unregisterProvider(config.usageProvider);
+				aliasRegistered = false;
 				warnedCollision = true;
 				pi.logger?.warn?.(
 					`Unregistered Magpie usage-only alias "${config.usageProvider}": provider ID is now owned by another provider.`,
 				);
+			} else if (!warnedCollision) {
+				warnedCollision = true;
+				pi.logger?.warn?.(
+					`Skipping Magpie usage-only alias "${config.usageProvider}": provider ID is already owned by another provider.`,
+				);
 			}
-		} else if (collision && !aliasRegistered && !warnedCollision) {
-			warnedCollision = true;
-			pi.logger?.warn?.(
-				`Skipping Magpie usage-only alias "${config.usageProvider}": provider ID is already owned by another provider.`,
-			);
+			return;
+		}
+
+		// In live interactive sessions, keep the uncollided alias registered and let
+		// `aliasUsageProvider.supports()` gate it synchronously against live AuthStorage
+		// so `/login`, `/logout`, and `--api-key` take effect immediately before cache lookup.
+		if (!aliasRegistered) {
+			pi.registerProvider(config.usageProvider, aliasProviderRegistration);
+			aliasRegistered = true;
+			warnedCollision = false;
 		}
 	}
 
@@ -321,7 +456,7 @@ export default async function magpieUsageExtension(pi: ExtensionAPI) {
 			validatesCredentials: false,
 			get cacheVersion(): number {
 				return computeCacheVersion({
-					configuredBaseUrl: getLiveBaseUrl(),
+					configuredBaseUrl: getInferenceConfiguredBaseUrl(),
 					envOverride: config.gatewayUrl,
 					providerFilter: config.providerFilter,
 					usesOmpCredential: true,
@@ -338,7 +473,7 @@ export default async function magpieUsageExtension(pi: ExtensionAPI) {
 			) {
 				return fetchMagpieUsage({
 					reportProvider: config.ompProvider,
-					configuredBaseUrl: params.baseUrl ?? getLiveBaseUrl(),
+					configuredBaseUrl: params.baseUrl ?? getInferenceConfiguredBaseUrl(),
 					ompApiKey: sanitizeOmpApiKey(params.credential?.apiKey),
 					overrideApiKey: process.env[SENTINEL_API_KEY_ENV],
 					signal: params.signal,
@@ -350,10 +485,9 @@ export default async function magpieUsageExtension(pi: ExtensionAPI) {
 		},
 	});
 
-	// Inspect OMP's real AuthStorage and ModelRegistry at load time so both one-shot CLI
-	// (`omp usage`) and interactive sessions:
-	// 1. Reserve `config.usageProvider` against built-in, configured, and credentialed providers.
-	// 2. Register the keyless alias ONLY when OMP cannot supply a request key for `config.ompProvider`.
+	// Inspect OMP's real AuthStorage and ModelRegistry at load time so one-shot CLI
+	// (`omp usage`) reserves `config.usageProvider` against built-in, configured, and
+	// credentialed providers, and registers the keyless alias only when needed.
 	const agentDir = getOmpAgentDir(pi);
 	const initialModelsCfg = loadEffectiveModelsConfig(config.ompProvider, agentDir);
 	const ompApi = getCodingAgentApi(pi);
@@ -371,15 +505,18 @@ export default async function magpieUsageExtension(pi: ExtensionAPI) {
 	}
 
 	try {
-		const ompHasRequestKey = probeRegistry
+		startupOmpHasRequestKey = probeRegistry
 			? await hasOmpRequestKey(probeRegistry, config.ompProvider)
 			: initialModelsCfg.provider.hasExplicitApiKey;
+		lastConfigKeyResolved = startupOmpHasRequestKey;
+
 		const collision = await isAliasColliding({
 			usageProvider: config.usageProvider,
 			ompProvider: config.ompProvider,
 			modelsAllProviders: initialModelsCfg.allProviders,
 			registry: probeRegistry,
 			aliasRegistered: false,
+			aliasUsageProvider,
 		});
 
 		if (collision) {
@@ -387,7 +524,7 @@ export default async function magpieUsageExtension(pi: ExtensionAPI) {
 			pi.logger?.warn?.(
 				`Skipping Magpie usage-only alias "${config.usageProvider}": provider ID is already owned by another provider.`,
 			);
-		} else if (!ompHasRequestKey) {
+		} else if (!startupOmpHasRequestKey) {
 			pi.registerProvider(config.usageProvider, aliasProviderRegistration);
 			aliasRegistered = true;
 		}
@@ -395,8 +532,7 @@ export default async function magpieUsageExtension(pi: ExtensionAPI) {
 		probeAuth?.close?.();
 	}
 
-	// Re-evaluate alias registration in live sessions after startup, switches, config edits,
-	// `--api-key` runtime overrides, and credential changes.
+	// Bind live ModelRegistry on non-input lifecycle events (never blocking `input` with catalog refreshes).
 	const onLifecycle = async (_event: unknown, ctx: { modelRegistry?: ModelRegistryLike }) => {
 		if (ctx?.modelRegistry) {
 			await reconcileAliasRegistration(ctx.modelRegistry);
@@ -404,7 +540,6 @@ export default async function magpieUsageExtension(pi: ExtensionAPI) {
 	};
 	pi.on("session_start", onLifecycle);
 	pi.on("session_switch", onLifecycle);
-	pi.on("input", onLifecycle);
 	pi.on("before_agent_start", onLifecycle);
 	pi.on("credential_disabled", onLifecycle);
 
@@ -416,8 +551,13 @@ export default async function magpieUsageExtension(pi: ExtensionAPI) {
 				ctx.ui.notify("Refreshing Magpie quotas...", "info");
 			}
 
-			// Refresh stale models.yml state and reconcile alias registration BEFORE resolving
+			// Refresh stale models.yml state on this explicit slash command BEFORE resolving
 			// live gateway URL and credentials so recent config edits take effect immediately.
+			try {
+				await ctx.modelRegistry.refreshIfStale?.();
+			} catch {
+				// Proceed with current loaded registry snapshot if refresh fails
+			}
 			await reconcileAliasRegistration(ctx.modelRegistry);
 
 			const configuredBaseUrl = ctx.modelRegistry.getProviderBaseUrl(config.ompProvider);
@@ -428,7 +568,7 @@ export default async function magpieUsageExtension(pi: ExtensionAPI) {
 				ompApiKey = undefined;
 			}
 
-			const report = await fetchMagpieUsage({
+			const result = await fetchMagpieUsageWithDiagnostics({
 				reportProvider: config.ompProvider,
 				configuredBaseUrl,
 				ompApiKey,
@@ -437,11 +577,14 @@ export default async function magpieUsageExtension(pi: ExtensionAPI) {
 				config,
 				forceRefresh,
 			});
-			if (!report) {
-				ctx.ui.notify("No Magpie quota data available (is Magpie gateway running?)", "warning");
+			if (!result.report) {
+				ctx.ui.notify(
+					result.diagnostic ?? "No Magpie quota data available (is Magpie gateway running?)",
+					"warning",
+				);
 				return;
 			}
-			ctx.ui.notify(formatUsageSummary(report), "info");
+			ctx.ui.notify(formatUsageSummary(result.report), "info");
 		},
 	});
 }
